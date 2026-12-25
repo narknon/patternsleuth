@@ -117,6 +117,10 @@ impl<'data> Image<'data> {
         exe_path: Option<P>,
         cache_functions: bool,
     ) -> Result<Image<'data>> {
+        #[cfg(feature = "image-elf")]
+        if let Some(base_address) = base_addr.filter(|_| data.starts_with(&object::elf::ELFMAG)) {
+            return ElfImage::read_loaded(base_address, exe_path, data);
+        }
         if let Ok(object) = object::File::parse(data) {
             return match object {
                 #[cfg(feature = "image-elf")]

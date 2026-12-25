@@ -9,8 +9,8 @@ use gimli::{BaseAddresses, CieOrFde, EhFrame, EhFrameHdr, NativeEndian, UnwindSe
 use crate::uesym;
 use anyhow::{Context, Error, Result, bail};
 use object::{
-    Endianness, File, Object, ObjectSection, SectionKind, elf::ProgramHeader64,
-    read::elf::ElfFile64, read::elf::ProgramHeader,
+    Endianness, File, Object, ObjectSection, SectionKind, elf::FileHeader64, elf::ProgramHeader64,
+    read::elf::ElfFile64, read::elf::FileHeader, read::elf::ProgramHeader,
 };
 
 #[derive(Clone)]
@@ -77,16 +77,18 @@ impl ElfImage {
 // read_inner
 impl ElfImage {
     /// Read and parse ELF object, using data from memory
+    /// `object` is `None` when the ELF is loaded in memory
     pub fn read_inner_memory<'data, P: AsRef<std::path::Path>>(
         base_address: u64,
         #[allow(unused_variables)] exe_path: Option<P>,
-        linked: bool,
         memory: Memory<'data>,
-        object: ElfFile64<'data>,
+        endian: Endianness,
+        segments: &[ProgramHeader64<Endianness>],
+        object: Option<ElfFile64<'data>>,
     ) -> Result<Image<'data>, anyhow::Error> {
         // start to parse eh_frame
 
-        let endian = object.endian();
+        let linked = object.is_none();
         let phdr_map = |segment: &ProgramHeader64<Endianness>| Elf64Phdr {
             p_type: segment.p_type(endian),
             p_flags: segment.p_flags(endian),
@@ -108,15 +110,48 @@ impl ElfImage {
             }
         };
 
-        let functions = if linked {
+        let functions = if let Some(object) = object {
+            let eh_frame = object
+                .section_by_name(".eh_frame")
+                .context("Cannot find section .eh_frame in elf")?;
+            let eh_frame_hdr = object
+                .section_by_name(".eh_frame_hdr")
+                .context("Cannot find section .eh_frame_hdr in elf")?;
+            let text = object.section_by_name(".text").unwrap();
+            let bases = gimli::BaseAddresses::default()
+                .set_eh_frame_hdr(eh_frame_hdr.address() as _)
+                .set_eh_frame(eh_frame.address())
+                .set_text(text.address() as _);
+            let eh_frameparsed = EhFrame::new(eh_frame.data().unwrap(), NativeEndian);
+            let mut entries = eh_frameparsed.entries(&bases);
+
+            let mut result = Vec::<Range<u64>>::new();
+
+            while let Some(entry) = entries.next().context("Iter over entry failed")? {
+                match entry {
+                    CieOrFde::Fde(partial) => {
+                        let fde = partial
+                            .parse(&mut EhFrame::cie_from_offset)
+                            .context("Failed parse fde item")?;
+                        // right now it's real address
+                        let start = fde.initial_address();
+                        let len = fde.len();
+                        result.push(start..(start + len));
+                    }
+                    CieOrFde::Cie(_) => {}
+                }
+            }
+            result.sort_by_key(|a| a.start);
+            // eprintln!("Found {} fde", result.len());
+            Ok(result)
+        } else {
             // try get address from phdr only when it's loaded in memory
             // otherwise, use section to avoid possible relocation problem with
             // eh_frame_hdr.
             // I assume if the encoding for the pointer is DW_EH_PE_indirect
             // that address might need to be filled by relocation, so if
             // the elf is opened as file, the address is not ready to use.
-            let eh_frame_hdr = object
-                .raw_segments()
+            let eh_frame_hdr = segments
                 .iter()
                 .find(|segment| segment.p_type(endian) == object::elf::PT_GNU_EH_FRAME)
                 .map(phdr_map)
@@ -174,40 +209,6 @@ impl ElfImage {
                     Ok(result)
                 })
                 .context("Cannot find eh_frame")?
-        } else {
-            let eh_frame = object
-                .section_by_name(".eh_frame")
-                .context("Cannot find section .eh_frame in elf")?;
-            let eh_frame_hdr = object
-                .section_by_name(".eh_frame_hdr")
-                .context("Cannot find section .eh_frame_hdr in elf")?;
-            let text = object.section_by_name(".text").unwrap();
-            let bases = gimli::BaseAddresses::default()
-                .set_eh_frame_hdr(eh_frame_hdr.address() as _)
-                .set_eh_frame(eh_frame.address())
-                .set_text(text.address() as _);
-            let eh_frameparsed = EhFrame::new(eh_frame.data().unwrap(), NativeEndian);
-            let mut entries = eh_frameparsed.entries(&bases);
-
-            let mut result = Vec::<Range<u64>>::new();
-
-            while let Some(entry) = entries.next().context("Iter over entry failed")? {
-                match entry {
-                    CieOrFde::Fde(partial) => {
-                        let fde = partial
-                            .parse(&mut EhFrame::cie_from_offset)
-                            .context("Failed parse fde item")?;
-                        // right now it's real address
-                        let start = fde.initial_address();
-                        let len = fde.len();
-                        result.push(start..(start + len));
-                    }
-                    CieOrFde::Cie(_) => {}
-                }
-            }
-            result.sort_by_key(|a| a.start);
-            // eprintln!("Found {} fde", result.len());
-            Ok(result)
         }?;
 
         #[cfg(feature = "symbols")]
@@ -248,7 +249,62 @@ impl ElfImage {
         object: object::File<'_>,
     ) -> Result<Image<'_>, anyhow::Error> {
         let base_address = base_addr.unwrap_or(object.relative_address_base());
-        let linked = base_addr.is_some();
+
+        if let File::Elf64(object) = object {
+            let endian = object.endian();
+            let segments = object.raw_segments();
+            let memory = Self::read_segments(
+                base_address,
+                false,
+                endian,
+                object.entry(),
+                segments,
+                object.data(),
+            );
+            Self::read_inner_memory(
+                base_address,
+                exe_path,
+                memory,
+                endian,
+                segments,
+                Some(object),
+            )
+        } else {
+            bail!("Not a elf file")
+        }
+    }
+
+    /// Read an ELF that is loaded in memory.
+    /// The section table usually isn't loaded, so its offset in the header points to
+    /// something else or past the end. Only the program headers can be used.
+    pub fn read_loaded<P: AsRef<std::path::Path>>(
+        base_address: u64,
+        exe_path: Option<P>,
+        data: &[u8],
+    ) -> Result<Image<'_>, anyhow::Error> {
+        let header = FileHeader64::<Endianness>::parse(data)?;
+        let endian = header.endian()?;
+        let segments = header.program_headers(endian, data)?;
+        let memory = Self::read_segments(
+            base_address,
+            true,
+            endian,
+            header.e_entry(endian),
+            segments,
+            data,
+        );
+        Self::read_inner_memory(base_address, exe_path, memory, endian, segments, None)
+    }
+
+    // the elf may not contains section table if it's in memory, use phdr instead.
+    fn read_segments<'data>(
+        base_address: u64,
+        linked: bool,
+        endian: Endianness,
+        entrypoint: u64,
+        segments: &[ProgramHeader64<Endianness>],
+        data: &'data [u8],
+    ) -> Memory<'data> {
         let calc_kind = |flag: u32| {
             if flag & object::elf::PF_X == object::elf::PF_X {
                 SectionKind::Text
@@ -261,71 +317,56 @@ impl ElfImage {
             }
         };
 
-        // the elf may not contains section table if it's in memory, use phdr instead.
-        if let File::Elf64(object) = object {
-            let endian = object.endian();
-            let phdr_map = |segment: &ProgramHeader64<Endianness>| Elf64Phdr {
-                p_type: segment.p_type(endian),
-                p_flags: segment.p_flags(endian),
-                p_offset: segment.p_offset(endian),
-                p_vaddr: segment.p_vaddr(endian),
-                p_paddr: segment.p_paddr(endian),
-                p_filesz: segment.p_filesz(endian),
-                p_memsz: segment.p_memsz(endian),
-                p_align: segment.p_align(endian),
-            };
-            let phdrs = object
-                .raw_segments()
-                .iter()
-                .filter(|segment| segment.p_type(endian) == object::elf::PT_LOAD)
-                .map(phdr_map)
-                .collect::<Vec<_>>();
+        let phdr_map = |segment: &ProgramHeader64<Endianness>| Elf64Phdr {
+            p_type: segment.p_type(endian),
+            p_flags: segment.p_flags(endian),
+            p_offset: segment.p_offset(endian),
+            p_vaddr: segment.p_vaddr(endian),
+            p_paddr: segment.p_paddr(endian),
+            p_filesz: segment.p_filesz(endian),
+            p_memsz: segment.p_memsz(endian),
+            p_align: segment.p_align(endian),
+        };
+        let phdrs = segments
+            .iter()
+            .filter(|segment| segment.p_type(endian) == object::elf::PT_LOAD)
+            .map(phdr_map)
+            .collect::<Vec<_>>();
 
-            let _map_end = phdrs
-                .iter()
-                .map(|p| p.p_vaddr + p.p_memsz)
-                .max()
-                .unwrap_or_default();
-            let map_start = phdrs.iter().map(|p| p.p_vaddr).min().unwrap_or_default();
+        let map_start = phdrs.iter().map(|p| p.p_vaddr).min().unwrap_or_default();
 
-            let get_offset = |segment: &Elf64Phdr| {
-                if linked {
-                    // for Elf loaded in memory, the map starts from smallest p_vaddr
-                    (segment.p_vaddr - map_start) as usize
-                        ..(segment.p_vaddr + segment.p_memsz - map_start) as usize
+        let get_offset = |segment: &Elf64Phdr| {
+            if linked {
+                // for Elf loaded in memory, the map starts from smallest p_vaddr
+                (segment.p_vaddr - map_start) as usize
+                    ..(segment.p_vaddr + segment.p_memsz - map_start) as usize
+            } else {
+                // for Elf file loaded as file, the map starts from 0
+                segment.p_offset as usize..(segment.p_offset + segment.p_filesz) as usize
+            }
+        };
+
+        let sections = phdrs
+            .iter()
+            .enumerate()
+            .map(|(idx, segment)| {
+                let vaddr_range = segment.p_vaddr..(segment.p_vaddr + segment.p_filesz);
+                let offset_range = get_offset(segment);
+                let section_name = if !vaddr_range.contains(&entrypoint) {
+                    format!("FakeSection {}", idx + 1)
                 } else {
-                    // for Elf file loaded as file, the map starts from 0
-                    segment.p_offset as usize..(segment.p_offset + segment.p_filesz) as usize
-                }
-            };
+                    ".text".to_owned()
+                };
+                NamedMemorySection::new(
+                    section_name,
+                    base_address + segment.p_vaddr,
+                    calc_kind(segment.p_flags),
+                    &data[offset_range],
+                )
+            })
+            .collect::<Vec<_>>();
 
-            let entrypoint = object.entry();
-            let sections = phdrs
-                .iter()
-                .enumerate()
-                .map(|(idx, segment)| {
-                    let vaddr_range = segment.p_vaddr..(segment.p_vaddr + segment.p_filesz);
-                    let offset_range = get_offset(segment);
-                    let section_name = if !vaddr_range.contains(&entrypoint) {
-                        format!("FakeSection {}", idx + 1)
-                    } else {
-                        ".text".to_owned()
-                    };
-                    NamedMemorySection::new(
-                        section_name,
-                        base_address + segment.p_vaddr,
-                        calc_kind(segment.p_flags),
-                        &object.data()[offset_range],
-                    )
-                })
-                .collect::<Vec<_>>();
-
-            let memory = Memory { sections };
-
-            Self::read_inner_memory(base_address, exe_path, linked, memory, object)
-        } else {
-            bail!("Not a elf file")
-        }
+        Memory { sections }
     }
 }
 
