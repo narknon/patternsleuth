@@ -56,7 +56,9 @@ impl ElfImage {
         address: u64,
     ) -> Result<Option<Range<u64>>, MemoryAccessError> {
         let x = self.functions.as_ref().unwrap();
-        Ok(x.iter().find(|p| p.contains(&address)).cloned())
+        // The functions are sorted by address.
+        let end = x.partition_point(|p| p.start <= address);
+        Ok(x[..end].last().filter(|p| p.contains(&address)).cloned())
     }
     pub fn get_child_functions(
         &self,
